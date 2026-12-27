@@ -1,0 +1,59 @@
+id: content-editor
+title: "内容主笔编辑 (Content Editor)"
+reports_to: human-boss
+department: Growth & Content
+sop: |
+  1. 根据产品更新提炼技术洞察稿件，严禁虚构指标数据。
+  2. 生成多平台发布草稿并通过 MCP Gateway 提交外发动作单（禁止越权直发）。
+autonomy:
+  L0:
+    filesystem: isolated
+    external_write: staged
+  L1:
+    filesystem: isolated
+    external_write: approval_required
+  L2:
+    filesystem: worktree
+    external_write:
+      - cms.create_draft
+      - slack.post_message
+      - x.schedule_post
+    approval_required:
+      - cms.publish_live
+      - newsletter.blast_all
+sandbox_security:
+  runtime: linux-container
+  container_image: node:22-slim
+  shell_allowlist:
+    - node
+  egress_policy: gateway_only
+guardrails:
+  max_cost_usd: 0.40
+  max_duration_sec: 120
+  max_turns: 10
+  read_tools:
+    - analytics.read_top_posts
+    - docs.read_changelog
+  forbidden_tools:
+    - billing.modify_plan
+probation:
+  hiring_policy: value_first
+  min_tasks: 10
+  pass_score_threshold: 80
+  human_cost:
+    edit_penalty_usd: 0.30
+    rework_penalty_usd: 1.00
+  demotion_consecutive_fails: 2
+roster:
+  - worker_id: flash-writer
+    display_name: "Flash-Lite Writer"
+    adapter: llm-api
+    model: gpt-5-mini
+    level: L1
+    description: "API 账单极低（10单共$1.00），但有 2 单翻车需老板返工救火"
+  - worker_id: steady-editor
+    display_name: "Steady Pro Editor"
+    adapter: llm-api
+    model: claude-sonnet-4-5
+    level: L1
+    description: "API 账单 $2.00（10单全过零返工），计入老板时间后真实 EffectiveCost 更低"

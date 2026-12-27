@@ -1,0 +1,11 @@
+node_modules/
+dist/
+.agentorg/worktrees/
+.agentorg/*.db
+.agentorg/*.db-wal
+.agentorg/*.db-shm
+*.tsbuildinfo
+.DS_Store
+.env
+.env.*
+.demo-company/

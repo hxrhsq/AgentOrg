@@ -1,0 +1,18 @@
+{
+  "name": "agentorg",
+  "version": "0.1.0",
+  "type": "module",
+  "bin": {
+    "agentorg": "./bin/agentorg.mjs"
+  },
+  "main": "./src/index.ts",
+  "dependencies": {
+    "@agentorg/adapters": "workspace:*",
+    "@agentorg/core": "workspace:*",
+    "@agentorg/gateway": "workspace:*",
+    "@agentorg/protocol": "workspace:*",
+    "@agentorg/sandbox": "workspace:*",
+    "@agentorg/server": "workspace:*",
+    "@agentorg/store": "workspace:*"
+  }
+}

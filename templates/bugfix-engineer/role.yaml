@@ -1,0 +1,63 @@
+id: bugfix-engineer
+title: "研发修复工程师 (Bugfix Engineer)"
+reports_to: human-boss
+department: Engineering
+sop: |
+  1. 先运行单元测试复现 Bug 并定位根因，禁止修改无关文件。
+  2. 修复代码后必须在隔离沙盒内跑通 node --test。
+  3. 提交精简根因说明，并将通知动作递交 MCP Gateway。
+autonomy:
+  L0:
+    filesystem: isolated
+    external_write: staged
+  L1:
+    filesystem: isolated
+    external_write: approval_required
+  L2:
+    filesystem: worktree
+    external_write:
+      - github.create_issue
+      - slack.post_message
+    approval_required:
+      - github.merge_pr
+      - payment.execute
+sandbox_security:
+  runtime: linux-container
+  container_image: node:22-slim
+  shell_allowlist:
+    - node --test
+    - git status
+    - git diff
+  egress_policy: gateway_only
+guardrails:
+  max_cost_usd: 0.25
+  max_duration_sec: 180
+  max_turns: 15
+  require_command_pass: "node --test test/pricing.test.mjs"
+  read_tools:
+    - github.get_issue
+    - docs.search
+  forbidden_tools:
+    - shell.rm_rf
+    - prod_db.drop_table
+probation:
+  hiring_policy: value_first
+  min_tasks: 8
+  pass_score_threshold: 85
+  human_cost:
+    edit_penalty_usd: 0.30
+    rework_penalty_usd: 1.00
+  demotion_consecutive_fails: 2
+roster:
+  - worker_id: deepseek-fixer
+    display_name: "DeepSeek-V3 Fixer"
+    adapter: container-script
+    model: deepseek-v3
+    level: L1
+    description: "主岗试用员工（L1）：直击根因、低 Token 消耗、零无效重试"
+  - worker_id: sonnet-architect
+    display_name: "Claude Sonnet 4.5 Explorer"
+    adapter: container-script
+    model: claude-sonnet-4-5
+    level: L0
+    description: "跟岗竞聘员工（L0）：广度扫描能力强，但探索轮次与单均花费较高"
