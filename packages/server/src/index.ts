@@ -1,3 +1,4 @@
+import { randomBytes, timingSafeEqual } from 'node:crypto';
 import { existsSync, readFileSync } from 'node:fs';
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from 'node:http';
 import type { AddressInfo } from 'node:net';
@@ -12,7 +13,7 @@ import {
   buildShowcaseContainerPlan,
   initializeShowcaseWorkspace,
 } from '@agentorg/core';
-import { AgentOrgDualGateway } from '@agentorg/gateway';
+import { AgentOrgDualGateway, type ToolHandler } from '@agentorg/gateway';
 import type { BossDecision } from '@agentorg/protocol';
 import { inspectPlatformSandboxSupport } from '@agentorg/sandbox';
 import { AgentOrgStore } from '@agentorg/store';
@@ -30,28 +31,73 @@ const MIME_TYPES: Record<string, string> = {
 export interface GovernanceServerOptions {
   workspaceDir: string;
   port?: number;
+  /** Defaults to 127.0.0.1. Binding to a LAN address requires a boss token. */
   host?: string;
+  /** Defaults to AGENTORG_BOSS_TOKEN, otherwise a random per-process token. */
+  bossToken?: string;
   webDistDir?: string;
   seedShowcase?: boolean;
   runInitialBugfixRace?: boolean;
+  /** Allows self-reported token usage; only for scripted demos and tests. */
+  allowSimulatedUsage?: boolean;
 }
 
 export interface RunningGovernanceServer {
   port: number;
   url: string;
+  bossToken: string;
   store: AgentOrgStore;
   gateway: AgentOrgDualGateway;
   engine: AgentOrgGovernanceEngine;
   close: () => Promise<void>;
 }
 
-export function createConfiguredEngine(workspaceDir: string): {
+export interface ConfiguredEngineOptions {
+  /**
+   * Installs explicitly simulated tool executors (default: true) so the built-in
+   * demo can run. Set to false to make every tool call fail loudly until real
+   * executors are wired in.
+   */
+  demoToolExecutors?: boolean;
+  /** Allows self-reported token usage; only for scripted demos and tests. */
+  allowSimulatedUsage?: boolean;
+}
+
+export function createConfiguredEngine(
+  workspaceDir: string,
+  options: ConfiguredEngineOptions = {},
+): {
   store: AgentOrgStore;
   gateway: AgentOrgDualGateway;
   engine: AgentOrgGovernanceEngine;
 } {
   const store = new AgentOrgStore(workspaceDir);
-  const gateway = new AgentOrgDualGateway({ store, bindHost: '0.0.0.0', port: 0 });
+  const useDemoExecutors = options.demoToolExecutors ?? true;
+
+  const simulatedReadTool: ToolHandler = async (toolName, args) => ({
+    simulated: true,
+    tool: toolName,
+    data: args,
+  });
+  const simulatedWriteTool: ToolHandler = async (toolName, args) => {
+    console.warn(
+      `[AgentOrg][SIMULATED] external write "${toolName}" was NOT executed (demo executor).`,
+    );
+    return { simulated: true, executed: false, tool: toolName, payload: args };
+  };
+
+  const gateway = new AgentOrgDualGateway({
+    store,
+    // Must stay reachable from the internal Docker bridge; every route except
+    // /health requires a per-run token.
+    bindHost: '0.0.0.0',
+    port: 0,
+    readToolHandler: useDemoExecutors ? simulatedReadTool : undefined,
+    writeToolExecutor: useDemoExecutors ? simulatedWriteTool : undefined,
+    toolExecutorsAreSimulated: useDemoExecutors,
+    allowSimulatedUsage:
+      options.allowSimulatedUsage ?? process.env.AGENTORG_ALLOW_SIMULATED_USAGE === '1',
+  });
   const engine = new AgentOrgGovernanceEngine(workspaceDir, store, gateway);
 
   engine.registerAdapter(new ContainerScriptWorkerAdapter(buildShowcaseContainerPlan));
@@ -65,7 +111,9 @@ export function createConfiguredEngine(workspaceDir: string): {
 export async function startGovernanceServer(
   options: GovernanceServerOptions,
 ): Promise<RunningGovernanceServer> {
-  const { store, gateway, engine } = createConfiguredEngine(options.workspaceDir);
+  const { store, gateway, engine } = createConfiguredEngine(options.workspaceDir, {
+    allowSimulatedUsage: options.allowSimulatedUsage,
+  });
   await gateway.start();
 
   if (options.seedShowcase !== false) {
@@ -86,8 +134,12 @@ export async function startGovernanceServer(
     }
   }
 
-  const host = options.host ?? '0.0.0.0';
+  const host = options.host ?? '127.0.0.1';
   const requestedPort = options.port ?? 4310;
+  const bossToken =
+    options.bossToken ??
+    process.env.AGENTORG_BOSS_TOKEN ??
+    randomBytes(24).toString('hex');
 
   const server: Server = createServer((req, res) => {
     handleRequest(req, res, {
@@ -95,6 +147,8 @@ export async function startGovernanceServer(
       gateway,
       engine,
       webDistDir: options.webDistDir,
+      bossToken,
+      bindHost: host,
     }).catch((err) => {
       sendJson(res, 500, {
         ok: false,
@@ -113,7 +167,8 @@ export async function startGovernanceServer(
 
   return {
     port: actualPort,
-    url: `http://localhost:${actualPort}`,
+    url: `http://localhost:${actualPort}/?token=${bossToken}`,
+    bossToken,
     store,
     gateway,
     engine,
@@ -126,11 +181,11 @@ export async function startGovernanceServer(
 }
 
 function sendJson(res: ServerResponse, statusCode: number, data: unknown): void {
+  // No CORS headers on purpose: the workbench UI is served from the same origin,
+  // and a wildcard policy would let any web page drive the Boss API.
   res.writeHead(statusCode, {
     'content-type': 'application/json; charset=utf-8',
-    'access-control-allow-origin': '*',
-    'access-control-allow-methods': 'GET,POST,OPTIONS',
-    'access-control-allow-headers': 'Content-Type,Authorization',
+    'cache-control': 'no-store',
   });
   res.end(JSON.stringify(data));
 }
@@ -144,6 +199,25 @@ async function readBody(req: IncomingMessage): Promise<Record<string, any>> {
   return raw ? (JSON.parse(raw) as Record<string, any>) : {};
 }
 
+const LOOPBACK_HOSTS = new Set(['localhost', '127.0.0.1', '[::1]', '::1']);
+
+function hostNameOf(headerValue: string | undefined): string {
+  if (!headerValue) {
+    return '';
+  }
+  try {
+    return new URL(`http://${headerValue}`).hostname.toLowerCase();
+  } catch {
+    return '';
+  }
+}
+
+function tokensMatch(provided: string, expected: string): boolean {
+  const a = Buffer.from(provided, 'utf8');
+  const b = Buffer.from(expected, 'utf8');
+  return a.length === b.length && timingSafeEqual(a, b);
+}
+
 async function handleRequest(
   req: IncomingMessage,
   res: ServerResponse,
@@ -152,20 +226,54 @@ async function handleRequest(
     gateway: AgentOrgDualGateway;
     engine: AgentOrgGovernanceEngine;
     webDistDir?: string;
+    bossToken: string;
+    bindHost: string;
   },
 ): Promise<void> {
-  if (req.method === 'OPTIONS') {
-    res.writeHead(204, {
-      'access-control-allow-origin': '*',
-      'access-control-allow-methods': 'GET,POST,OPTIONS',
-      'access-control-allow-headers': 'Content-Type,Authorization',
-    });
-    res.end();
+  const requestHost = hostNameOf(req.headers.host);
+
+  // DNS-rebinding / LAN-drive-by defence: when we only listen on loopback, a
+  // request arriving with a non-loopback Host header is not from this machine's
+  // own browser.
+  if (LOOPBACK_HOSTS.has(ctx.bindHost.toLowerCase()) && !LOOPBACK_HOSTS.has(requestHost)) {
+    sendJson(res, 403, { ok: false, error: 'Refusing non-loopback Host header' });
     return;
+  }
+
+  // Same-origin only: the workbench never needs cross-origin access.
+  const originHeader = req.headers.origin;
+  if (typeof originHeader === 'string' && originHeader.length > 0) {
+    let originHost = '';
+    try {
+      originHost = new URL(originHeader).hostname.toLowerCase();
+    } catch {
+      originHost = '';
+    }
+    if (originHost !== requestHost) {
+      sendJson(res, 403, { ok: false, error: 'Cross-origin requests are not allowed' });
+      return;
+    }
   }
 
   const parsedUrl = new URL(req.url ?? '/', 'http://localhost');
   const pathname = parsedUrl.pathname;
+
+  if (pathname.startsWith('/api/')) {
+    const auth = req.headers.authorization;
+    const headerToken =
+      typeof auth === 'string' && auth.startsWith('Bearer ')
+        ? auth.slice('Bearer '.length).trim()
+        : typeof req.headers['x-agentorg-boss-token'] === 'string'
+          ? req.headers['x-agentorg-boss-token'].trim()
+          : '';
+    if (!tokensMatch(headerToken, ctx.bossToken)) {
+      sendJson(res, 401, {
+        ok: false,
+        error: 'Missing or invalid boss token. Open the URL printed by `agentorg up`.',
+      });
+      return;
+    }
+  }
 
   if (req.method === 'GET' && pathname === '/api/overview') {
     const roles = ctx.store.listRoles().map((role) => ({

@@ -1,4 +1,5 @@
 import { execFileSync, spawn } from 'node:child_process';
+import { randomUUID } from 'node:crypto';
 import { existsSync, mkdirSync, rmSync } from 'node:fs';
 import { join, resolve } from 'node:path';
 import type { RoleConfig } from '@agentorg/protocol';
@@ -352,9 +353,13 @@ export class LinuxContainerSandbox {
     const gatewayBaseUrl = `http://${bridgeIp}:${req.gatewayPort}`;
     const timeoutMs = req.timeoutMs ?? req.role.guardrails.max_duration_sec * 1000;
 
+    const containerName = `agentorg-${randomUUID().replace(/-/g, '').slice(0, 12)}`;
+
     const dockerArgs: string[] = [
       'run',
       '--rm',
+      '--name',
+      containerName,
       '--network',
       AGENTORG_INTERNAL_NETWORK,
       '--cap-drop=ALL',
@@ -411,6 +416,13 @@ export class LinuxContainerSandbox {
 
       const timer = setTimeout(() => {
         timedOut = true;
+        // Killing the `docker run` client does NOT stop the container, so the
+        // container itself must be killed by name; otherwise it keeps burning
+        // CPU/memory until it exits on its own.
+        const killer = spawn('docker', ['kill', containerName], { stdio: 'ignore' });
+        killer.on('error', () => {
+          /* docker unavailable or container already gone */
+        });
         child.kill('SIGKILL');
       }, timeoutMs);
 

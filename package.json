@@ -10,7 +10,7 @@
   "scripts": {
     "build": "pnpm -r build",
     "test": "vitest run",
-    "typecheck": "tsc -b",
+    "typecheck": "tsc -p tsconfig.json --noEmit",
     "demo": "node --experimental-sqlite --import tsx packages/cli/src/index.ts demo",
     "up": "node --experimental-sqlite --import tsx packages/cli/src/index.ts up"
   },

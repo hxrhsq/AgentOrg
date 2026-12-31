@@ -84,22 +84,61 @@ AgentOrg refuses to fake cross-platform parity by silently dropping security iso
 pnpm install --allow-build=esbuild
 pnpm --filter @agentorg/web build
 
-# 2. Run the live Docker-isolated Bugfix Engineer ($0.03 vs $0.18) CLI showcase
+# 2. Run the scripted Docker-isolated Bugfix Engineer CLI showcase
 pnpm demo
 
-# 3. Launch the local Boss Governance Workbench UI (http://localhost:4310)
-pnpm up
+# 3. Launch the local Boss Governance Workbench UI
+#    NOTE: `pnpm up` is pnpm's built-in dependency-update command, so the script
+#    must be invoked as `pnpm run up`.
+pnpm run up
+#    -> prints a URL like http://localhost:4310/?token=<boss-token>; open it as-is.
+#    Every /api/* route requires that token (or AGENTORG_BOSS_TOKEN).
 
-# 4. Run end-to-end container security, EffectiveCost & SHA-256 audit tests
+# 4. Run governance, gateway-hardening, workbench-auth & audit tests
+#    (the container isolation tests are skipped automatically when Docker is absent)
 NODE_OPTIONS="--experimental-sqlite" pnpm test
+
+# 5. Type-check every package (the root tsconfig.json covers all non-web packages)
+pnpm typecheck
 ```
 
 ---
 
 ## Built-in Hero Templates
 
-1. **`templates/bugfix-engineer` (`研发修复工程师`)**: Pits two models against the same real invoice tax bug inside isolated Docker containers & Git Worktrees (`$0.03` / `0` wasted actions vs `$0.18` / `3` wasted actions), runs `node --test` inside the container, stages Slack notifications in Outbox, and walks through **Scoped Formal Offer signing**.
-2. **`templates/content-editor` (`内容主笔编辑`)**: Demonstrates `EffectiveCost` TCO governance (`$1.00` API bill + 2 failed tasks requiring Boss rework = `$0.375/task` vs `$2.00` API bill with `10/10` zero-rework delivery = `$0.200/task`) and Outbox external publishing protection.
+> **These two templates are scripted replays, not measured model benchmarks.** Both candidates run
+> pre-written container scripts (`ContainerScriptWorkerAdapter`) and self-report their token usage
+> through `simulatedUsage`; the 7 "historical" probation tasks are seeded fixtures. The `$0.03` /
+> `$0.18`, `0` / `3` wasted actions and `8/8` figures below exist to exercise the governance flow
+> end to end — they are **not** evidence about any model's real cost or quality. A real comparison
+> needs `LlmApiWorkerAdapter` (or a CLI adapter) with live credentials, and self-reported metrics
+> stay disabled unless you explicitly opt in.
+
+1. **`templates/bugfix-engineer` (`研发修复工程师`)**: Runs two scripted candidates against the same invoice tax bug inside isolated Docker containers & Git Worktrees (scripted `$0.03` / `0` wasted actions vs `$0.18` / `3` wasted actions), runs `node --test` inside the container, stages Slack notifications in Outbox, and walks through **Scoped Formal Offer signing**.
+2. **`templates/content-editor` (`内容主笔编辑`)**: Demonstrates `EffectiveCost` TCO governance with a fixed scenario (`$1.00` API bill + 2 failed tasks requiring Boss rework = `$0.375/task` vs `$2.00` API bill with `10/10` zero-rework delivery = `$0.200/task`) and Outbox external publishing protection.
+
+---
+
+## Metrics Integrity & Configuration
+
+What the gateway now enforces, and what it refuses to take on trust:
+
+| Concern | Behaviour |
+| :--- | :--- |
+| Token / cost metering | Proxy-observed by default. `simulatedUsage` (self-reported usage) is **rejected with HTTP 403** unless the gateway is built with `allowSimulatedUsage: true`; the demo CLI opts in and prints a warning. Sessions that used it are flagged `simulated_usage`, and their submissions carry `+ simulated-metrics` in `sandbox_mode`. |
+| Wasted actions | Raised only by proxy-observed events. The self-reported `POST /telemetry/wasted` endpoint has been **removed**, and `recordWastedAction()` clamps negative / non-finite counts to `0`. |
+| External writes | A gateway without `readToolHandler` / `writeToolExecutor` now **fails loudly (HTTP 501 + `TOOL_EXECUTION_FAILED` audit event)** instead of recording an action that never happened. `createConfiguredEngine()` installs explicitly *simulated* executors (marked `simulated: true` in the audit trail) so the demo still runs; pass `demoToolExecutors: false` to get the loud failure instead. |
+| Boss Workbench API | Every `/api/*` route requires the boss token (`Authorization: Bearer …` or `x-agentorg-boss-token`), the server binds `127.0.0.1` by default, wildcard CORS is gone, and cross-origin or non-loopback-`Host` requests are rejected (DNS-rebinding defence). |
+| Container timeout | The container itself is killed by name (`docker kill`), not just the `docker run` client. |
+
+Environment variables:
+
+| Variable | Purpose |
+| :--- | :--- |
+| `AGENTORG_BOSS_TOKEN` | Fixed boss token for the workbench API. Otherwise a random one is generated per start and printed in the URL. |
+| `AGENTORG_HOST` | Workbench bind address (default `127.0.0.1`). |
+| `AGENTORG_ALLOW_SIMULATED_USAGE` | Set to `1` only when you intentionally run scripted / self-reporting workers. |
+| `OPENAI_API_KEY` / `DEEPSEEK_API_KEY` | Real upstream metering through the LLM proxy. |
 
 ---
 

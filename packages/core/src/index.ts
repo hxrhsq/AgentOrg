@@ -365,7 +365,11 @@ export class AgentOrgGovernanceEngine {
       edit_distance_ratio: 0,
       final_score: null,
       human_intervention_cost_usd: 0,
-      sandbox_mode: execOut.sandboxMode,
+      // Self-reported (simulated) metrics must be visibly distinguishable from
+      // proxy-observed ones wherever this submission is shown or audited.
+      sandbox_mode: session.simulated_usage
+        ? `${execOut.sandboxMode} + simulated-metrics`
+        : execOut.sandboxMode,
       created_at: new Date().toISOString(),
     };
 

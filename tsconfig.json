@@ -1,0 +1,21 @@
+{
+  "extends": "./tsconfig.base.json",
+  "compilerOptions": {
+    "noEmit": true,
+    "declaration": false,
+    "sourceMap": false,
+    "types": ["node"],
+    "paths": {
+      "@agentorg/adapters": ["./packages/adapters/src/index.ts"],
+      "@agentorg/cli": ["./packages/cli/src/index.ts"],
+      "@agentorg/core": ["./packages/core/src/index.ts"],
+      "@agentorg/gateway": ["./packages/gateway/src/index.ts"],
+      "@agentorg/protocol": ["./packages/protocol/src/index.ts"],
+      "@agentorg/sandbox": ["./packages/sandbox/src/index.ts"],
+      "@agentorg/server": ["./packages/server/src/index.ts"],
+      "@agentorg/store": ["./packages/store/src/index.ts"]
+    }
+  },
+  "include": ["packages/*/src/**/*.ts", "packages/*/test/**/*.ts"],
+  "exclude": ["node_modules", "packages/web", "vitest.config.ts"]
+}

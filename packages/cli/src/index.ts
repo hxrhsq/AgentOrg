@@ -28,9 +28,16 @@ async function runDemo(targetDir?: string): Promise<void> {
   console.log('  AgentOrg v0.1 — AI Employee Role Design & Governance Demo');
   console.log('======================================================================');
   console.log(`Workspace : ${workspaceDir}`);
-  console.log(`Sandbox   : ${cap.tier} — ${cap.summary}\n`);
+  console.log(`Sandbox   : ${cap.tier} — ${cap.summary}`);
+  console.log(
+    'Metrics   : SCRIPTED REPLAY — both candidates run pre-written container scripts and\n' +
+      '            self-report their token usage; external writes use simulated executors.\n' +
+      '            These numbers demonstrate the governance flow, not measured model quality.\n',
+  );
 
-  const { store, gateway, engine } = createConfiguredEngine(workspaceDir);
+  const { store, gateway, engine } = createConfiguredEngine(workspaceDir, {
+    allowSimulatedUsage: true,
+  });
   await gateway.start();
 
   try {
@@ -106,6 +113,8 @@ async function runDemo(targetDir?: string): Promise<void> {
 
 async function runUp(args: string[]): Promise<void> {
   const port = Number(parseFlag(args, '--port') ?? process.env.PORT ?? 4310);
+  const host = parseFlag(args, '--host') ?? process.env.AGENTORG_HOST ?? '127.0.0.1';
+  const bossToken = parseFlag(args, '--token') ?? process.env.AGENTORG_BOSS_TOKEN;
   const workspaceDir = resolve(
     parseFlag(args, '--dir') ?? join(process.cwd(), '.demo-company'),
   );
@@ -113,17 +122,30 @@ async function runUp(args: string[]): Promise<void> {
   const running = await startGovernanceServer({
     workspaceDir,
     port,
+    host,
+    bossToken,
     webDistDir: DEFAULT_WEB_DIST,
     seedShowcase: true,
     runInitialBugfixRace: true,
+    // The built-in demo runs scripted candidates that self-report token usage.
+    allowSimulatedUsage: true,
   });
 
   console.log('======================================================================');
   console.log('  AgentOrg Boss Workbench & Dual Security Gateway Running');
   console.log('======================================================================');
   console.log(`  Workbench URL : ${running.url}`);
+  console.log(`  Boss Token    : ${running.bossToken}`);
+  console.log(`  Bind Host     : ${host}`);
   console.log(`  Workspace Dir : ${workspaceDir}`);
   console.log(`  Gateway Port  : ${running.gateway.getPort()} (Internal Docker Bridge Locked)`);
+  console.log('  Metrics       : scripted replay (self-reported) — demo only');
+  if (!['127.0.0.1', 'localhost', '::1'].includes(host)) {
+    console.log(
+      '  WARNING       : bound to a non-loopback address; anyone who can reach this port\n' +
+        '                  still needs the boss token, but prefer 127.0.0.1.',
+    );
+  }
   console.log('======================================================================');
 }
 
@@ -163,9 +185,15 @@ async function main(): Promise<void> {
   console.log(`AgentOrg CLI v0.1.0 — Treat AI Agents Like Employees
 
 Usage:
-  agentorg demo [--dir <workspace>]        Run live Docker-isolated Bugfix Engineer ($0.03 vs $0.18) race & Formal Offer flow
-  agentorg up [--port 4310] [--dir <dir>]  Launch Boss Governance Workbench UI & Dual Security Gateway
+  agentorg demo [--dir <workspace>]        Run the scripted Docker-isolated Bugfix Engineer race & Formal Offer flow
+  agentorg up [--port 4310] [--dir <dir>] [--host 127.0.0.1] [--token <boss-token>]
+                                           Launch Boss Governance Workbench UI & Dual Security Gateway
   agentorg audit [--dir <workspace>]       Verify SHA-256 immutable audit ledger integrity
+
+Notes:
+  • The built-in demo replays scripted candidates that self-report token usage and use
+    simulated tool executors; its numbers are not measured model performance.
+  • The workbench API requires the boss token printed by "agentorg up" (or AGENTORG_BOSS_TOKEN).
 `);
 }
 

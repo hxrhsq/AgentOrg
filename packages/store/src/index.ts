@@ -503,6 +503,23 @@ export class AgentOrgStore {
     return this.listOutboxActions({ submission_id: submissionId });
   }
 
+  /**
+   * Updates exactly one Outbox action, so a single executor failure can be marked
+   * `blocked` without touching the other actions of the same submission.
+   */
+  public updateOutboxStatusById(
+    outboxId: string,
+    toStatus: OutboxActionRecord['status'],
+    blockReason: string | null = null,
+  ): void {
+    const now = new Date().toISOString();
+    this.db
+      .prepare(
+        'UPDATE outbox_actions SET status = ?, block_reason = COALESCE(?, block_reason), resolved_at = ? WHERE outbox_id = ?',
+      )
+      .run(toStatus, blockReason, now, outboxId);
+  }
+
   public listOutboxActions(filter?: {
     task_id?: string;
     submission_id?: string;

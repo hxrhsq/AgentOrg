@@ -203,7 +203,32 @@ const LEVEL_LABELS: Record<string, string> = {
   dismissed: '已解雇',
 };
 
+const BOSS_TOKEN_STORAGE_KEY = 'agentorg.bossToken';
+
+function readBossToken(): string {
+  if (typeof window === 'undefined') {
+    return '';
+  }
+  const fromQuery = new URLSearchParams(window.location.search).get('token');
+  if (fromQuery) {
+    window.sessionStorage.setItem(BOSS_TOKEN_STORAGE_KEY, fromQuery);
+    return fromQuery;
+  }
+  return window.sessionStorage.getItem(BOSS_TOKEN_STORAGE_KEY) ?? '';
+}
+
+async function apiFetch(input: string, init?: RequestInit): Promise<Response> {
+  const token = readBossToken();
+  const headers = new Headers(init?.headers ?? {});
+  if (token) {
+    headers.set('Authorization', `Bearer ${token}`);
+  }
+  return fetch(input, { ...init, headers });
+}
+
 export function App(): React.ReactElement {
+  const [bossToken, setBossToken] = useState<string>(() => readBossToken());
+  const [tokenDraft, setTokenDraft] = useState('');
   const [data, setData] = useState<OverviewPayload | null>(null);
   const [activeTab, setActiveTab] = useState<ActiveTab>('arena');
   const [busy, setBusy] = useState(false);
@@ -219,7 +244,13 @@ export function App(): React.ReactElement {
   const [offerNotes, setOfferNotes] = useState<Record<string, string>>({});
 
   const loadOverview = useCallback(async () => {
-    const resp = await fetch('/api/overview');
+    const resp = await apiFetch('/api/overview');
+    if (resp.status === 401) {
+      window.sessionStorage.removeItem(BOSS_TOKEN_STORAGE_KEY);
+      setBossToken('');
+      setNotice({ text: '老板令牌缺失或已失效，请重新粘贴终端里打印的令牌。', isError: true });
+      return;
+    }
     const json = await resp.json();
     if (json.ok) {
       setData(json);
@@ -237,16 +268,19 @@ export function App(): React.ReactElement {
   }, []);
 
   useEffect(() => {
+    if (!bossToken) {
+      return;
+    }
     loadOverview().catch((err) =>
       setNotice({ text: `加载治理状态失败: ${String(err)}`, isError: true }),
     );
-  }, [loadOverview]);
+  }, [loadOverview, bossToken]);
 
   const handleDispatchRace = async () => {
     setBusy(true);
     setNotice({ text: '正在启动隔离 Linux 容器沙盒 (agentorg-internal-net) 并行派发真活赛马...' });
     try {
-      const resp = await fetch('/api/tasks/race', {
+      const resp = await apiFetch('/api/tasks/race', {
         method: 'POST',
         headers: { 'content-type': 'application/json' },
         body: JSON.stringify({
@@ -276,7 +310,7 @@ export function App(): React.ReactElement {
   ) => {
     setBusy(true);
     try {
-      const resp = await fetch(`/api/tasks/${encodeURIComponent(taskId)}/review`, {
+      const resp = await apiFetch(`/api/tasks/${encodeURIComponent(taskId)}/review`, {
         method: 'POST',
         headers: { 'content-type': 'application/json' },
         body: JSON.stringify({
@@ -324,7 +358,7 @@ export function App(): React.ReactElement {
     setBusy(true);
     try {
       const granted = offerPermSelection[report.report_id] ?? [];
-      const resp = await fetch('/api/offers/sign', {
+      const resp = await apiFetch('/api/offers/sign', {
         method: 'POST',
         headers: { 'content-type': 'application/json' },
         body: JSON.stringify({
@@ -356,7 +390,7 @@ export function App(): React.ReactElement {
   ) => {
     setBusy(true);
     try {
-      const resp = await fetch(endpoint, {
+      const resp = await apiFetch(endpoint, {
         method: 'POST',
         headers: { 'content-type': 'application/json' },
         body: JSON.stringify({
@@ -375,6 +409,39 @@ export function App(): React.ReactElement {
       setBusy(false);
     }
   };
+
+  if (!bossToken) {
+    return (
+      <div className="app-shell">
+        <h1>AgentOrg 岗位设计与员工治理台</h1>
+        <p>
+          这个工作台需要老板令牌。请打开终端里 <code>agentorg up</code> 打印的完整链接
+          （形如 <code>http://localhost:4310/?token=…</code>），或在下方粘贴令牌。
+        </p>
+        <input
+          type="password"
+          value={tokenDraft}
+          placeholder="粘贴 boss token"
+          onChange={(e) => setTokenDraft(e.target.value)}
+        />
+        <button
+          type="button"
+          onClick={() => {
+            const trimmed = tokenDraft.trim();
+            if (!trimmed) {
+              return;
+            }
+            window.sessionStorage.setItem(BOSS_TOKEN_STORAGE_KEY, trimmed);
+            setBossToken(trimmed);
+            setTokenDraft('');
+          }}
+        >
+          使用令牌进入
+        </button>
+        {notice ? <p>{notice.text}</p> : null}
+      </div>
+    );
+  }
 
   if (!data) {
     return (

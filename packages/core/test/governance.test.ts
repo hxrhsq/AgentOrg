@@ -1,3 +1,4 @@
+import { execFileSync } from 'node:child_process';
 import { mkdtempSync, readFileSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -12,6 +13,25 @@ import { createConfiguredEngine } from '@agentorg/server';
 import { BUGFIX_ROLE_YAML } from '../src/showcase.js';
 
 const tempDirs: string[] = [];
+
+const dockerAvailable = (() => {
+  try {
+    execFileSync('docker', ['version', '--format', '{{.Server.Version}}'], {
+      stdio: 'pipe',
+      timeout: 5000,
+    });
+    return true;
+  } catch {
+    return false;
+  }
+})();
+
+if (!dockerAvailable) {
+  console.warn(
+    '[agentorg] Docker is unavailable: the container sandbox tests are skipped. ' +
+      'Run the suite on a Linux/macOS host with Docker to exercise the isolation guarantees.',
+  );
+}
 
 function makeTempWorkspace(): string {
   const dir = mkdtempSync(join(tmpdir(), 'agentorg-test-'));
@@ -69,9 +89,9 @@ describe('AgentOrg Governance, Security Sandbox & Scoped Offer Invariants', () =
     expect(validateShellCommand('node --test $(whoami)', allowlist).allowed).toBe(false);
   });
 
-  it('blocks direct internet egress & masks .git inside real Linux Docker --internal container while allowing MCP Outbox', async () => {
+  it.skipIf(!dockerAvailable)('blocks direct internet egress & masks .git inside real Linux Docker --internal container while allowing MCP Outbox', async () => {
     const ws = makeTempWorkspace();
-    const { store, gateway, engine } = createConfiguredEngine(ws);
+    const { store, gateway, engine } = createConfiguredEngine(ws, { allowSimulatedUsage: true });
     await gateway.start();
 
     try {
@@ -139,9 +159,9 @@ describe('AgentOrg Governance, Security Sandbox & Scoped Offer Invariants', () =
     }
   });
 
-  it('runs live Bugfix Engineer race ($0.03 vs $0.18), refuses auto-promotion, enforces cropped Formal Offer & L2 demotion, and verifies SHA-256 audit chain', async () => {
+  it.skipIf(!dockerAvailable)('runs live Bugfix Engineer race ($0.03 vs $0.18), refuses auto-promotion, enforces cropped Formal Offer & L2 demotion, and verifies SHA-256 audit chain', async () => {
     const ws = makeTempWorkspace();
-    const { store, gateway, engine } = createConfiguredEngine(ws);
+    const { store, gateway, engine } = createConfiguredEngine(ws, { allowSimulatedUsage: true });
     await gateway.start();
 
     try {

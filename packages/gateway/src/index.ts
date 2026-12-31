@@ -31,6 +31,8 @@ export interface RunSessionContext {
   blocked_actions: number;
   budget_exceeded: boolean;
   veto_reason: string | null;
+  /** True once this session self-declared any token usage (scripted demo path only). */
+  simulated_usage: boolean;
 }
 
 export type ToolHandler = (
@@ -56,6 +58,24 @@ export interface GatewayOptions {
   readToolHandler?: ToolHandler;
   writeToolExecutor?: ToolHandler;
   llmUpstreamHandler?: LLMUpstreamHandler;
+  /**
+   * Allows callers to self-report token usage through `simulatedUsage`.
+   * Off by default: it lets the governed worker declare its own cost, which
+   * defeats proxy-observed metering. Enable only for scripted demos/tests.
+   */
+  allowSimulatedUsage?: boolean;
+  /** Marks the configured tool executors as simulated so audit events record it. */
+  toolExecutorsAreSimulated?: boolean;
+}
+
+function missingToolExecutor(kind: 'read' | 'write'): ToolHandler {
+  const optionName = kind === 'read' ? 'readToolHandler' : 'writeToolExecutor';
+  return async (toolName: string) => {
+    throw new Error(
+      `No ${kind} tool executor configured for "${toolName}". Pass ${optionName} to AgentOrgDualGateway, ` +
+        'or use createConfiguredEngine() with demoToolExecutors for explicitly simulated executors.',
+    );
+  };
 }
 
 export class AgentOrgDualGateway {
@@ -64,6 +84,8 @@ export class AgentOrgDualGateway {
   private readonly readToolHandler: ToolHandler;
   private readonly writeToolExecutor: ToolHandler;
   private readonly llmUpstreamHandler?: LLMUpstreamHandler;
+  private readonly allowSimulatedUsage: boolean;
+  private readonly toolExecutorsAreSimulated: boolean;
   private server: Server | null = null;
   private boundHost: string;
   private boundPort: number;
@@ -72,13 +94,13 @@ export class AgentOrgDualGateway {
     this.store = options.store;
     this.boundHost = options.bindHost ?? '0.0.0.0';
     this.boundPort = options.port ?? 0;
-    this.readToolHandler =
-      options.readToolHandler ??
-      (async (toolName, args) => ({ ok: true, tool: toolName, data: args }));
-    this.writeToolExecutor =
-      options.writeToolExecutor ??
-      (async (toolName, args) => ({ executed: true, tool: toolName, payload: args }));
+    // Never silently pretend an external action happened: an unconfigured
+    // executor must fail loudly instead of recording a fake "executed" result.
+    this.readToolHandler = options.readToolHandler ?? missingToolExecutor('read');
+    this.writeToolExecutor = options.writeToolExecutor ?? missingToolExecutor('write');
     this.llmUpstreamHandler = options.llmUpstreamHandler;
+    this.allowSimulatedUsage = options.allowSimulatedUsage ?? false;
+    this.toolExecutorsAreSimulated = options.toolExecutorsAreSimulated ?? false;
   }
 
   public registerRunSession(input: {
@@ -102,6 +124,7 @@ export class AgentOrgDualGateway {
       blocked_actions: 0,
       budget_exceeded: false,
       veto_reason: null,
+      simulated_usage: false,
     };
     this.sessions.set(token, ctx);
     return ctx;
@@ -119,9 +142,13 @@ export class AgentOrgDualGateway {
 
   public recordWastedAction(runToken: string, count = 1): void {
     const ctx = this.sessions.get(runToken);
-    if (ctx) {
-      ctx.wasted_actions += count;
+    if (!ctx) {
+      return;
     }
+    // Only proxy-observed counters may raise this number; a negative or
+    // non-finite value must never lower it.
+    const safeCount = Number.isFinite(count) ? Math.max(0, Math.trunc(count)) : 0;
+    ctx.wasted_actions += safeCount;
   }
 
   public async start(): Promise<{ host: string; port: number; baseUrl: string }> {
@@ -246,13 +273,36 @@ export class AgentOrgDualGateway {
 
     // 2. Check read-only tools
     if (role.guardrails.read_tools.includes(toolName)) {
-      const data = await this.readToolHandler(toolName, args);
-      return {
-        allowed: true,
-        mode: 'read_executed',
-        status_code: 200,
-        result: data,
-      };
+      try {
+        const data = await this.readToolHandler(toolName, args);
+        return {
+          allowed: true,
+          mode: 'read_executed',
+          status_code: 200,
+          result: data,
+        };
+      } catch (err) {
+        const message = err instanceof Error ? err.message : String(err);
+        this.store.appendAuditEvent({
+          event_type: 'TOOL_EXECUTION_FAILED',
+          actor: `worker:${worker.worker_id}`,
+          role_id: role.id,
+          worker_id: worker.worker_id,
+          payload: {
+            task_id,
+            submission_id,
+            tool_name: toolName,
+            kind: 'read',
+            error: message,
+          },
+        });
+        return {
+          allowed: false,
+          mode: 'blocked',
+          status_code: 501,
+          error: message,
+        };
+      }
     }
 
     // 3. Check external write / approval_required declarations in Role JD
@@ -427,7 +477,50 @@ export class AgentOrgDualGateway {
       }
 
       // Explicitly granted in signed Formal Offer -> Autonomous execution + Immutable Audit record
-      const execResult = await this.writeToolExecutor(toolName, args);
+      let execResult: unknown;
+      try {
+        execResult = await this.writeToolExecutor(toolName, args);
+      } catch (err) {
+        const message = err instanceof Error ? err.message : String(err);
+        this.store.insertOutboxAction({
+          outbox_id: outboxId,
+          task_id,
+          submission_id,
+          role_id: role.id,
+          worker_id: worker.worker_id,
+          worker_level_at_call: 'L2',
+          tool_name: toolName,
+          payload_json: JSON.stringify(args),
+          status: 'blocked',
+          block_reason: `executor error: ${message}`,
+          created_at: now,
+          resolved_at: now,
+        });
+
+        this.store.appendAuditEvent({
+          event_type: 'TOOL_EXECUTION_FAILED',
+          actor: `worker:${worker.worker_id}`,
+          role_id: role.id,
+          worker_id: worker.worker_id,
+          payload: {
+            outbox_id: outboxId,
+            task_id,
+            tool_name: toolName,
+            offer_id: worker.active_offer_id,
+            kind: 'write',
+            error: message,
+          },
+        });
+
+        return {
+          allowed: false,
+          mode: 'blocked',
+          status_code: 501,
+          outbox_id: outboxId,
+          error: message,
+        };
+      }
+
       this.store.insertOutboxAction({
         outbox_id: outboxId,
         task_id,
@@ -454,6 +547,7 @@ export class AgentOrgDualGateway {
           tool_name: toolName,
           offer_id: worker.active_offer_id,
           autonomous: true,
+          simulated: this.toolExecutorsAreSimulated,
         },
       });
 
@@ -476,13 +570,20 @@ export class AgentOrgDualGateway {
 
   /**
    * Releases staged Outbox actions for the winning submission and discards all others for the task.
+   * An action whose executor fails is marked `blocked` and reported in `failed`; it is never
+   * recorded as released.
    */
   public async resolveTaskOutbox(
     taskId: string,
     winningSubmissionId: string | null,
-  ): Promise<{ released: OutboxActionRecord[]; discardedCount: number }> {
+  ): Promise<{
+    released: OutboxActionRecord[];
+    discardedCount: number;
+    failed: OutboxActionRecord[];
+  }> {
     const allActions = this.store.listOutboxActions({ task_id: taskId });
     const released: OutboxActionRecord[] = [];
+    const failed: OutboxActionRecord[] = [];
     let discardedCount = 0;
 
     for (const act of allActions) {
@@ -490,12 +591,34 @@ export class AgentOrgDualGateway {
         continue;
       }
       if (winningSubmissionId && act.submission_id === winningSubmissionId) {
-        await this.writeToolExecutor(act.tool_name, JSON.parse(act.payload_json));
-        this.store.updateOutboxStatusBySubmission(
-          act.submission_id,
-          ['staged', 'pending_approval'],
-          'released',
-        );
+        try {
+          await this.writeToolExecutor(act.tool_name, JSON.parse(act.payload_json));
+        } catch (err) {
+          const message = err instanceof Error ? err.message : String(err);
+          this.store.updateOutboxStatusById(
+            act.outbox_id,
+            'blocked',
+            `executor error: ${message}`,
+          );
+          this.store.appendAuditEvent({
+            event_type: 'TOOL_EXECUTION_FAILED',
+            actor: 'human-boss',
+            role_id: act.role_id,
+            worker_id: act.worker_id,
+            payload: {
+              outbox_id: act.outbox_id,
+              task_id: taskId,
+              tool_name: act.tool_name,
+              approved_by_adoption: true,
+              kind: 'write',
+              error: message,
+            },
+          });
+          failed.push({ ...act, status: 'blocked' });
+          continue;
+        }
+
+        this.store.updateOutboxStatusById(act.outbox_id, 'released');
         this.store.appendAuditEvent({
           event_type: 'OUTBOX_ACTION_RELEASED',
           actor: 'human-boss',
@@ -506,15 +629,12 @@ export class AgentOrgDualGateway {
             task_id: taskId,
             tool_name: act.tool_name,
             approved_by_adoption: true,
+            simulated: this.toolExecutorsAreSimulated,
           },
         });
         released.push({ ...act, status: 'released' });
       } else {
-        this.store.updateOutboxStatusBySubmission(
-          act.submission_id,
-          ['staged', 'pending_approval'],
-          'discarded',
-        );
+        this.store.updateOutboxStatusById(act.outbox_id, 'discarded');
         this.store.appendAuditEvent({
           event_type: 'OUTBOX_ACTION_DISCARDED',
           actor: 'system',
@@ -530,7 +650,7 @@ export class AgentOrgDualGateway {
       }
     }
 
-    return { released, discardedCount };
+    return { released, discardedCount, failed };
   }
 
   /**
@@ -553,6 +673,7 @@ export class AgentOrgDualGateway {
     status_code: number;
     content?: string;
     cost_usd?: number;
+    simulated?: boolean;
     error?: string;
   }> {
     const session = this.sessions.get(runToken);
@@ -578,6 +699,17 @@ export class AgentOrgDualGateway {
     let explicitCost: number | undefined;
 
     if (payload.simulatedUsage) {
+      if (!this.allowSimulatedUsage) {
+        return {
+          allowed: false,
+          status_code: 403,
+          error:
+            'Self-reported simulatedUsage is disabled on this gateway: it would let the governed ' +
+            'worker declare its own cost. Enable allowSimulatedUsage (or AGENTORG_ALLOW_SIMULATED_USAGE=1) ' +
+            'only for scripted demos and tests.',
+        };
+      }
+      session.simulated_usage = true;
       content = payload.simulatedUsage.content;
       inTok = payload.simulatedUsage.input_tokens;
       outTok = payload.simulatedUsage.output_tokens;
@@ -657,6 +789,7 @@ export class AgentOrgDualGateway {
       status_code: 200,
       content,
       cost_usd: session.model_cost_usd,
+      simulated: session.simulated_usage,
     };
   }
 
@@ -756,25 +889,17 @@ export class AgentOrgDualGateway {
           JSON.stringify({
             choices: [{ message: { role: 'assistant', content: outcome.content } }],
             agentorg_cost_usd: outcome.cost_usd,
+            agentorg_simulated: outcome.simulated ?? false,
           }),
         );
       }
       return;
     }
 
-    if (req.method === 'POST' && url === '/telemetry/wasted') {
-      const session = this.sessions.get(token);
-      if (!session) {
-        res.writeHead(401, { 'content-type': 'application/json' });
-        res.end(JSON.stringify({ error: 'Invalid token' }));
-        return;
-      }
-      const body = await this.readJsonBody(req);
-      this.recordWastedAction(token, Number(body.count ?? 1));
-      res.writeHead(200, { 'content-type': 'application/json' });
-      res.end(JSON.stringify({ ok: true, wasted_actions: session.wasted_actions }));
-      return;
-    }
+    // `/telemetry/wasted` was removed on purpose: a governed worker must not be
+    // able to report — or lower — its own wasted-action counter. Wasted actions
+    // are now only raised by proxy-observed events (blocked tool calls, upstream
+    // LLM failures, vetoed turns) or by host-side code via recordWastedAction().
 
     res.writeHead(404, { 'content-type': 'application/json' });
     res.end(JSON.stringify({ error: 'Not found' }));
